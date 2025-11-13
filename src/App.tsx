@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from "react";
 import axios from "axios";
 import styled from "styled-components";
+import { Toaster } from "react-hot-toast";
+import toast from "react-hot-toast";
+import IssuesReport from "./IssuesReport";
 
 interface Position {
   REPORTING_DATE: string;
@@ -300,15 +303,53 @@ const ReturnValue = styled.span<{ value: number }>`
 `;
 
 const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'positions' | 'returns'>('positions');
+  const [activeTab, setActiveTab] = useState<'positions' | 'returns' | 'issues'>('positions');
   const [positions, setPositions] = useState<Position[]>([]);
   
-  // Portfolio Returns state
   const [startDate, setStartDate] = useState("2020-09-22");
   const [endDate, setEndDate] = useState("2020-09-23");
   const [positionReturns, setPositionReturns] = useState<PositionReturn[]>([]);
   const [portfolioReturns, setPortfolioReturns] = useState<PortfolioReturn[]>([]);
   const [availableDates, setAvailableDates] = useState<string[]>([]);
+  const [calculatingReturns, setCalculatingReturns] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files[0]) {
+      setSelectedFile(e.target.files[0]);
+    }
+  };
+
+  const handleUpload = async () => {
+    if (!selectedFile) {
+      toast.error("Please select a file first.");
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", selectedFile);
+
+    setUploading(true);
+    try {
+      await axios.post("http://127.0.0.1:5000/upload_excel", formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      toast.success("File uploaded and processed successfully!");
+      const [positionsRes, datesRes] = await Promise.all([
+        axios.get("http://127.0.0.1:5000/positions_over_million"),
+        axios.get("http://127.0.0.1:5000/available_dates"),
+      ]);
+
+      setPositions(positionsRes.data);
+      setAvailableDates(datesRes.data);
+    } catch (err) {
+      toast.error("Error uploading file");
+      console.error(err);
+    } finally {
+      setUploading(false);
+    }
+  };
 
   useEffect(() => {
     axios.get("http://127.0.0.1:5000/positions_over_million")
@@ -323,12 +364,22 @@ const App: React.FC = () => {
   }, []);
 
   const fetchReturns = () => {
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    if (start > end) {
+      toast.error("Start date cannot be later than end date.");
+      return;
+    }
+    setCalculatingReturns(true);
     axios.get("http://127.0.0.1:5000/portfolio_returns", { params: { start_date: startDate, end_date: endDate } })
       .then(res => {
         setPositionReturns(res.data.position_returns);
         setPortfolioReturns(res.data.portfolio_returns);
+        setCalculatingReturns(false);
       })
-      .catch(err => console.error(err));
+      .catch(err => {
+        console.error(err)
+        setCalculatingReturns(false);});
   }
 
   const totalMarketValue = positions.reduce((sum, p) => sum + p.MARKET_VALUE_EUR, 0);
@@ -339,6 +390,42 @@ const App: React.FC = () => {
         <MainTitle>Financial Dashboard</MainTitle>
       </Header>
 
+      <ControlPanel style={{ marginBottom: '2.5rem' }}>
+        <ControlRow>
+          <FormGroup style={{ flex: 2 }}>
+            <Label>Upload Excel File</Label>
+            <input
+              type="file"
+              accept=".xlsx"
+              onChange={handleFileChange}
+              style={{
+                background: "rgba(255, 255, 255, 0.08)",
+                border: "1px solid rgba(255, 255, 255, 0.15)",
+                borderRadius: "8px",
+                padding: "0.75rem 1rem",
+                color: "#e0e0e0",
+                fontSize: "1rem",
+                width: "97%",
+                cursor: "pointer"
+              }}
+            />
+          </FormGroup>
+
+          <Button
+            style={{
+              height: "50px",
+              minWidth: "200px",
+              opacity: uploading ? 0.6 : 1,
+              cursor: uploading ? "not-allowed" : "pointer",
+            }}
+            onClick={handleUpload}
+            disabled={uploading}
+          >
+            {uploading ? "Uploading..." : "Upload & Process"}
+          </Button>
+        </ControlRow>
+      </ControlPanel>
+
       <NavTabs>
         <Tab active={activeTab === 'positions'} onClick={() => setActiveTab('positions')}>
           High-Value Positions
@@ -346,19 +433,18 @@ const App: React.FC = () => {
         <Tab active={activeTab === 'returns'} onClick={() => setActiveTab('returns')}>
           Portfolio Returns
         </Tab>
+        <Tab active={activeTab === 'issues'} onClick={() => setActiveTab('issues')}>
+          Data Quality Report
+        </Tab>
       </NavTabs>
 
-      {activeTab === 'positions' ? (
+      {activeTab === 'positions' && (
         <>
           <SectionHeader>
             <SectionTitle>
               Positions Above €1M
               <Badge>{positions.length} positions</Badge>
             </SectionTitle>
-            <StatsCard>
-              <StatValue>€{(totalMarketValue / 1000000).toFixed(2)}M</StatValue>
-              <StatLabel>Total Market Value</StatLabel>
-            </StatsCard>
           </SectionHeader>
 
           <Section>
@@ -392,7 +478,8 @@ const App: React.FC = () => {
             </TableContainer>
           </Section>
         </>
-      ) : (
+      )}
+      {activeTab === 'returns' && (
         <>
           <ControlPanel>
             <ControlRow>
@@ -410,7 +497,13 @@ const App: React.FC = () => {
                 </Select>
               </FormGroup>
               
-              <Button onClick={fetchReturns}>Calculate Returns</Button>
+              <Button 
+                style={{minWidth: '200px', opacity: calculatingReturns ? 0.6 : 1, cursor: calculatingReturns ? 'not-allowed' : 'pointer'}}
+                onClick={fetchReturns}
+                disabled={calculatingReturns}
+              >
+                {calculatingReturns ? 'Calculating' : 'Calculate Returns'}
+              </Button>
             </ControlRow>
           </ControlPanel>
 
@@ -501,6 +594,8 @@ const App: React.FC = () => {
           </Section>
         </>
       )}
+      {activeTab === 'issues' && (<IssuesReport />)}
+      <Toaster position="top-center" />
     </AppContainer>
   );
 };

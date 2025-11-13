@@ -4,76 +4,96 @@ import pandas as pd
 from flask import request
 from datetime import timedelta
 import numpy as np
-import xlsxwriter
 import os
+from functools import lru_cache
 
 app = Flask(__name__)
 CORS(app) 
 
-# Load Excel sheets
-xlsx_file = "sample-dataset-portfolio.xlsx"  # replace with your file path
-position_df = pd.read_excel(xlsx_file, sheet_name="POSITION")
-instrument_df = pd.read_excel(xlsx_file, sheet_name="INSTRUMENT")
-underlying_df = pd.read_excel(xlsx_file, sheet_name="UNDERLYING")
-fx_df = pd.read_excel(xlsx_file, sheet_name="FX")
+UPLOAD_FOLDER = "uploads"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+position_df = None
+instrument_df = None
+underlying_df = None
+fx_df = None
+generated_dates = []
+
+@app.route("/upload_excel", methods=["POST"])
+def upload_excel():
+    global position_df, instrument_df, underlying_df, fx_df, generated_dates, instr_map, underlying_map
+
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"error": "No file selected"}), 400
+
+    filepath = os.path.join(UPLOAD_FOLDER, file.filename)
+    print("heree", filepath)
+    file.save(filepath)
+
+    try:
+        position_df = pd.read_excel(filepath, sheet_name="POSITION")
+        instrument_df = pd.read_excel(filepath, sheet_name="INSTRUMENT")
+        underlying_df = pd.read_excel(filepath, sheet_name="UNDERLYING")
+        fx_df = pd.read_excel(filepath, sheet_name="FX")
+
+        position_df["REPORTING_DATE"] = excel_date_to_datetime(position_df["REPORTING_DATE"])
+        instrument_df["REPORTING_DATE"] = excel_date_to_datetime(instrument_df["REPORTING_DATE"])
+        underlying_df["REPORTING_DATE"] = excel_date_to_datetime(underlying_df["REPORTING_DATE"])
+        fx_df["REPORTING_DATE"] = excel_date_to_datetime(fx_df["REPORTING_DATE"])
+
+        original_dates = sorted(position_df["REPORTING_DATE"].unique())
+        base_date = original_dates[0]
+        n_reports = 12
+        generated_dates = [base_date + timedelta(days=i) for i in range(n_reports)]
+
+        def apply_noise(df, cols, seed=None):
+            np.random.seed(seed)
+            noisy_df = df.copy()
+            for col in cols:
+                if col in noisy_df.columns:
+                    noisy_df[col] = noisy_df[col] * (1 + np.random.normal(0, 0.1, len(noisy_df)))
+            return noisy_df
+
+        positions_list, instruments_list, fx_list = [], [], []
+        for i, new_date in enumerate(generated_dates):
+            noisy_pos = apply_noise(position_df, ["NOMINAL"], seed=i)
+            noisy_pos["NOMINAL"] = noisy_pos["NOMINAL"].round().astype(int)
+            noisy_pos["REPORTING_DATE"] = new_date
+            positions_list.append(noisy_pos)
+
+            noisy_instr = apply_noise(instrument_df, ["PRICE"], seed=i)
+            noisy_instr["REPORTING_DATE"] = new_date
+            instruments_list.append(noisy_instr)
+
+            noisy_fx = apply_noise(fx_df, ["RATE"], seed=i)
+            noisy_fx["REPORTING_DATE"] = new_date
+            fx_list.append(noisy_fx)
+
+        position_df = pd.concat(positions_list, ignore_index=True)
+        instrument_df = pd.concat(instruments_list, ignore_index=True)
+        fx_df = pd.concat(fx_list, ignore_index=True)
+        underlying_df = underlying_df.copy()
+
+        instr_map = instrument_df.set_index(["INSTRUMENT_ID", "REPORTING_DATE"])[["PRICE", "CCY"]].to_dict(orient="index")
+
+        underlying_map = {}
+        for (instr_id, date), group in underlying_df.groupby(["INSTRUMENT_ID", "REPORTING_DATE"]):
+            underlying_map[(instr_id, date)] = list(zip(group["UNDERLYING_ID"], group["WEIGHT"] / 100))
+
+        return jsonify({"message": "File uploaded and synthetic data generated successfully"})
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 def excel_date_to_datetime(col):
-    # Try converting to numeric (float), coercing errors
     col_numeric = pd.to_numeric(col, errors='coerce')
-    # Convert numeric Excel serials to datetime
     dt = pd.to_datetime(col_numeric, origin='1899-12-30', unit='D', errors='coerce')
-    # For any remaining NaT, try parsing as string
     dt_filled = dt.fillna(pd.to_datetime(col, errors='coerce', format="%m/%d/%Y"))
     return dt_filled
-
-# Apply to your sheets
-position_df["REPORTING_DATE"] = excel_date_to_datetime(position_df["REPORTING_DATE"])
-instrument_df["REPORTING_DATE"] = excel_date_to_datetime(instrument_df["REPORTING_DATE"])
-underlying_df["REPORTING_DATE"] = excel_date_to_datetime(underlying_df["REPORTING_DATE"])
-fx_df["REPORTING_DATE"] = excel_date_to_datetime(fx_df["REPORTING_DATE"])
-
-
-# --- Generate 12 synthetic reporting dates with ±10% Gaussian noise ---
-original_dates = sorted(position_df["REPORTING_DATE"].unique())
-base_date = original_dates[0]  # take first original date as base
-n_reports = 12
-generated_dates = [base_date + timedelta(days=i) for i in range(n_reports)]
-
-def apply_noise(df, cols, seed=None):
-    np.random.seed(seed)
-    noisy_df = df.copy()
-    for col in cols:
-        if col in noisy_df.columns:
-            noisy_df[col] = noisy_df[col] * (1 + np.random.normal(0, 0.1, len(noisy_df)))
-    return noisy_df
-
-# --- Generate new POSITION, INSTRUMENT, FX data for all reporting dates ---
-positions_list = []
-instruments_list = []
-fx_list = []
-
-for i, new_date in enumerate(generated_dates):
-    # POSITION: apply noise to NOMINAL and keep int
-    noisy_pos = apply_noise(position_df, ["NOMINAL"], seed=i)
-    noisy_pos["NOMINAL"] = noisy_pos["NOMINAL"].round().astype(int)
-    noisy_pos["REPORTING_DATE"] = new_date
-    positions_list.append(noisy_pos)
-
-    # INSTRUMENT: apply noise to PRICE
-    noisy_instr = apply_noise(instrument_df, ["PRICE"], seed=i)
-    noisy_instr["REPORTING_DATE"] = new_date
-    instruments_list.append(noisy_instr)
-
-    # FX: apply noise to RATE
-    noisy_fx = apply_noise(fx_df, ["RATE"], seed=i)
-    noisy_fx["REPORTING_DATE"] = new_date
-    fx_list.append(noisy_fx)
-
-# Concatenate all
-position_df = pd.concat(positions_list, ignore_index=True)
-instrument_df = pd.concat(instruments_list, ignore_index=True)
-fx_df = pd.concat(fx_list, ignore_index=True)
-underlying_df = underlying_df.copy()  # UNDERLYING stays unchanged
 
 def convert_to_eur(amount, ccy, fx_df):
     if ccy == "EUR":
@@ -82,28 +102,136 @@ def convert_to_eur(amount, ccy, fx_df):
     rate = fx_rate_row["RATE"]
     return amount / rate
 
-# Recursive function to calculate market value
-def calculate_market_value(instr_id, nominal, date):
-    print(f"Calculating MV for {instr_id} on {date.date() } with nominal {nominal}")
-    print(instrument_df)
-    instr = instrument_df[(instrument_df["INSTRUMENT_ID"] == instr_id) & (instrument_df["REPORTING_DATE"] == date)]
-    print(f"Instrument data: {instr}")
-    if instr.empty:
-        return 0
-    instr = instr.iloc[0]
-    price = instr["PRICE"]
-    ccy = instr["CCY"]
-    underlying = underlying_df[(underlying_df["INSTRUMENT_ID"] == instr_id) & (underlying_df["REPORTING_DATE"] == date)]
-    if not underlying.empty:
-        total_value = 0
-        for _, row in underlying.iterrows():
-            weight = row["WEIGHT"] / 100
-            total_value += calculate_market_value(row["UNDERLYING_ID"], nominal * weight, date)
-        return total_value
+# @lru_cache(maxsize=None)
+def calculate_market_value(instr_id: str, nominal: float, date):
+    key = (instr_id, date)
     
-    market_value = nominal * price
-    return convert_to_eur(market_value, ccy, fx_df)
+    if key in underlying_map:
+        total = 0
+        for underlying_id, weight in underlying_map[key]:
+            total += calculate_market_value(underlying_id, nominal * weight, date)
+        return total
 
+    price_ccy = instr_map.get(key)
+    if not price_ccy:
+        return 0
+    price, ccy = price_ccy["PRICE"], price_ccy["CCY"]
+    return convert_to_eur(nominal * price, ccy, fx_df)
+
+UPLOAD_FOLDER = "uploads"
+FILENAME = "sample-dataset-portfolio.xlsx"
+
+def clean_cols(df):
+    df.columns = df.columns.str.strip().str.upper()
+    return df
+
+def check_duplicates(df, key_cols, label, checks):
+    dupes = df[df.duplicated(subset=key_cols, keep=False)]
+    title = f"Duplicate Primary Keys in {label}"
+    if not dupes.empty:
+        checks.append({
+            "title": title,
+            "status": "fail",
+            "count": len(dupes),
+            "rows": dupes.head(20).to_dict(orient="records")
+        })
+    else:
+        checks.append({"title": title, "status": "pass"})
+
+def check_missing(df, required_cols, label, checks):
+    missing = df[df[required_cols].isnull().any(axis=1)]
+    title = f"Missing Values in {label}"
+    if not missing.empty:
+        checks.append({
+            "title": title,
+            "status": "fail",
+            "count": len(missing),
+            "rows": missing.head(20).to_dict(orient="records")
+        })
+    else:
+        checks.append({"title": title, "status": "pass"})
+
+@app.route("/check_data_quality", methods=["GET"])
+def check_data_quality():
+    file_path = os.path.join(UPLOAD_FOLDER, FILENAME)
+    if not os.path.exists(file_path):
+        return jsonify({"error": f"File not found in /{UPLOAD_FOLDER}"}), 404
+
+    try:
+        sheets = pd.read_excel(file_path, sheet_name=None)
+    except Exception as e:
+        return jsonify({"error": f"Failed to read Excel file: {str(e)}"}), 500
+
+    try:
+        position = clean_cols(sheets["POSITION"])
+        instrument = clean_cols(sheets["INSTRUMENT"])
+        underlying = clean_cols(sheets["UNDERLYING"])
+        fx = clean_cols(sheets["FX"])
+    except KeyError as e:
+        return jsonify({"error": f"Missing expected sheet: {e}"}), 400
+    
+    checks = []
+
+    check_duplicates(instrument, ["REPORTING_DATE", "INSTRUMENT_ID"], "INSTRUMENT", checks)
+    check_duplicates(position, ["REPORTING_DATE", "INSTRUMENT_ID", "PORTFOLIO_ID"], "POSITION", checks)
+    check_duplicates(underlying, ["REPORTING_DATE", "INSTRUMENT_ID", "UNDERLYING_ID"], "UNDERLYING", checks)
+    check_duplicates(fx, ["REPORTING_DATE", "CCY1", "CCY2"], "FX", checks)
+
+    check_missing(instrument, ["REPORTING_DATE", "INSTRUMENT_ID", "NAME", "PRICE", "CCY"], "INSTRUMENT", checks)
+    check_missing(position, ["REPORTING_DATE", "INSTRUMENT_ID", "PORTFOLIO_ID", "NOMINAL"], "POSITION", checks)
+    check_missing(underlying, ["REPORTING_DATE", "INSTRUMENT_ID", "UNDERLYING_ID", "WEIGHT"], "UNDERLYING", checks)
+    check_missing(fx, ["REPORTING_DATE", "CCY1", "CCY2", "RATE"], "FX", checks)
+
+    instr_keys = instrument[["REPORTING_DATE", "INSTRUMENT_ID"]].drop_duplicates()
+
+    def add_check(title, df):
+        if not df.empty:
+            checks.append({
+                "title": title,
+                "status": "fail",
+                "count": len(df),
+                "rows": df.head(20).to_dict(orient="records")
+            })
+        else:
+            checks.append({"title": title, "status": "pass"})
+
+    missing_instr_refs = position.merge(instr_keys, on=["REPORTING_DATE", "INSTRUMENT_ID"],
+                                        how="left", indicator=True)
+    add_check("Missing Instruments (POSITION→INSTRUMENT)",
+              missing_instr_refs.loc[missing_instr_refs["_merge"] == "left_only"])
+
+    missing_basket_instr = underlying.merge(instr_keys, on=["REPORTING_DATE", "INSTRUMENT_ID"],
+                                            how="left", indicator=True)
+    add_check("Missing Basket Instruments (UNDERLYING→INSTRUMENT)",
+              missing_basket_instr.loc[missing_basket_instr["_merge"] == "left_only"])
+
+    missing_underlying_refs = underlying.merge(
+        instr_keys.rename(columns={"INSTRUMENT_ID": "UNDERLYING_ID"}),
+        on=["REPORTING_DATE", "UNDERLYING_ID"], how="left", indicator=True
+    )
+    add_check("Missing Underlying Instruments (UNDERLYING→INSTRUMENT)",
+              missing_underlying_refs.loc[missing_underlying_refs["_merge"] == "left_only"])
+
+    dates_in_pos = set(position["REPORTING_DATE"].unique())
+    dates_in_instr = set(instrument["REPORTING_DATE"].unique())
+    missing_dates = dates_in_pos - dates_in_instr
+    if missing_dates:
+        checks.append({
+            "title": "Reporting Dates Missing in INSTRUMENT",
+            "status": "fail",
+            "count": len(missing_dates),
+            "missing_dates": list(missing_dates)
+        })
+    else:
+        checks.append({"title": "Reporting Dates Missing in INSTRUMENT", "status": "pass"})
+
+    overall_status = "pass" if all(c["status"] == "pass" for c in checks) else "fail"
+
+    return jsonify({
+        "overall_status": overall_status,
+        "checks": checks
+    })
+    
 @app.route("/positions_over_million", methods=["GET"])
 def positions_over_million():
     result = []
@@ -132,7 +260,6 @@ def portfolio_returns():
         pos_mv_start = calculate_market_value(row["INSTRUMENT_ID"], row["NOMINAL"], start_date)
         pos_mv_end = calculate_market_value(row["INSTRUMENT_ID"], row["NOMINAL"], end_date)
         pos_return = pos_mv_end - pos_mv_start
-        # Append position-level return
         results.append({
             "REPORTING_DATE_START": start_date.strftime("%Y-%m-%d"),
             "REPORTING_DATE_END": end_date.strftime("%Y-%m-%d"),
@@ -144,12 +271,10 @@ def portfolio_returns():
             "RETURN_EUR": float(round(pos_return, 2))
         })
 
-        # Sum portfolio-level return
         if row["PORTFOLIO_ID"] not in portfolio_totals:
             portfolio_totals[row["PORTFOLIO_ID"]] = 0
         portfolio_totals[row["PORTFOLIO_ID"]] += pos_return
 
-    # Portfolio-level summary
     portfolio_summary = [
         {"PORTFOLIO_ID": pid, "RETURN_EUR": round(ret, 2)} for pid, ret in portfolio_totals.items()
     ]
